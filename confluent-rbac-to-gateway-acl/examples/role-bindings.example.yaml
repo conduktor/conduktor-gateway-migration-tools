@@ -1,0 +1,35 @@
+# Example RBAC role-binding export, in the shape rbac_to_gateway_acl.py expects
+# with RBAC_SOURCE=file. It's the same shape the MDS source is normalized into.
+# Copy it and adapt the principals, resource patterns and cluster id.
+#
+# DeveloperWrite has no Group entry: producers don't join consumer groups, and
+# ROLE_TO_ACL_OPS doesn't map one.
+"User:CN=payments-app,OU=payments,O=Example,C=US":
+  DeveloperRead:
+    - resourcePatterns:
+        - name: "payments.events."
+          patternType: PREFIXED
+          resourceType: Topic
+        - name: "payments-consumer."
+          patternType: PREFIXED
+          resourceType: Group
+      scope:
+        clusters:
+          kafka-cluster: my-kafka-cluster-id
+  DeveloperWrite:
+    - resourcePatterns:
+        - name: "payments.commands."
+          patternType: PREFIXED
+          resourceType: Topic
+      scope:
+        clusters:
+          kafka-cluster: my-kafka-cluster-id
+"User:CN=reporting-app,OU=analytics,O=Example,C=US":
+  ResourceOwner:
+    - resourcePatterns:
+        - name: "reporting.daily"
+          patternType: LITERAL
+          resourceType: Topic
+      scope:
+        clusters:
+          kafka-cluster: my-kafka-cluster-id
