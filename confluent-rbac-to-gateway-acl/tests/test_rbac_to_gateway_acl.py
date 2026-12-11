@@ -73,6 +73,16 @@ def test_bindings_on_other_clusters_are_skipped():
     assert acls == set()
 
 
+def test_skipped_log_counts_resource_patterns(caplog):
+    # Two bindings on another cluster, holding three resource patterns in total.
+    two_patterns = binding("Topic", "a", cluster="other")
+    two_patterns["resourcePatterns"].append({"resourceType": "Group", "name": "g", "patternType": "LITERAL"})
+    roles = {"DeveloperRead": [two_patterns], "DeveloperWrite": [binding("Topic", "b", cluster="other")]}
+    with caplog.at_level("INFO", logger="rbac-to-gateway-acl"):
+        assert sync.desired_acls_for_principal(PRINCIPAL, roles, CLUSTER) == set()
+    assert "skipped 3 resourcePattern(s)" in caplog.text
+
+
 def test_no_cluster_filter_keeps_everything():
     acls = sync.desired_acls_for_principal(
         PRINCIPAL, {"DeveloperRead": [binding("Topic", "t", cluster="other")]}, None

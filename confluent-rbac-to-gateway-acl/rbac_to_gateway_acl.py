@@ -31,8 +31,7 @@ deployment. As shipped, CREATE, DELETE, ALTER, ALTER_CONFIGS and
 DESCRIBE_CONFIGS are never granted through the Gateway: resource lifecycle
 and config stay governed on Confluent Platform only. Under this default,
 ResourceOwner on Topic collapses to exactly DeveloperRead + DeveloperWrite --
-intentional, not a bug, and logged on every run so it's never mistaken for a
-mapping gap.
+intentional, not a mapping gap (see the role mapping table in the README).
 
 Configuration is via environment variables so the same script runs against
 any Gateway / cluster / client deployment without code changes:
@@ -244,7 +243,7 @@ def desired_acls_for_principal(principal, roles, source_cluster_id):
         for binding in bindings:
             cluster_id = binding.get("scope", {}).get("clusters", {}).get("kafka-cluster")
             if source_cluster_id and cluster_id != source_cluster_id:
-                skipped_other_cluster += 1
+                skipped_other_cluster += len(binding["resourcePatterns"])
                 continue
 
             for rp in binding["resourcePatterns"]:
