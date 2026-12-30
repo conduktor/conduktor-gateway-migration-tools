@@ -30,8 +30,9 @@ ROLE_TO_ACL_OPS below is a default policy, not a fixed rule -- edit it per
 deployment. As shipped, CREATE, DELETE, ALTER, ALTER_CONFIGS and
 DESCRIBE_CONFIGS are never granted through the Gateway: resource lifecycle
 and config stay governed on Confluent Platform only. Under this default,
-ResourceOwner on Topic collapses to exactly DeveloperRead + DeveloperWrite --
-intentional, not a mapping gap (see the role mapping table in the README).
+ResourceOwner collapses to DeveloperRead + DeveloperWrite across Topic,
+Group and TransactionalId -- intentional, not a mapping gap (see the role
+mapping table in the README).
 
 Configuration is via environment variables so the same script runs against
 any Gateway / cluster / client deployment without code changes:
@@ -64,34 +65,46 @@ any Gateway / cluster / client deployment without code changes:
                                 ROLE_TO_ACL_OPS on this cluster is discovered
                                 automatically and synced -- a full sync, not a
                                 per-principal one. Set this only to narrow a run to
-                                specific principals.
+                                specific principals (or to prune a principal whose
+                                last role binding was revoked in MDS).
 
-    GATEWAY_BOOTSTRAP_SERVERS   Gateway bootstrap, e.g. localhost:6969
+    GATEWAY_BOOTSTRAP_SERVERS   Gateway bootstrap, e.g. gateway.example.com:6969.
+                                Optional only when ACL_SYNC_DRY_RUN=true (offline plan).
     GATEWAY_SECURITY_PROTOCOL   Default: SSL
     GATEWAY_SSL_KEYSTORE_LOCATION   PKCS12 keystore for the ACL-admin identity
-                                     (must be a Gateway superuser)
+                                     (must be a Gateway superuser; required for SSL)
     GATEWAY_SSL_KEYSTORE_PASSWORD
     GATEWAY_SSL_CA_LOCATION      PEM CA certificate used to verify the Gateway
                                   (librdkafka's ssl.ca.location wants PEM, not a JKS
                                   truststore)
+    GATEWAY_SSL_ENDPOINT_IDENTIFICATION
+                                  TLS hostname verification algorithm: "https" (default)
+                                  or "none" (test environments where the Gateway cert
+                                  SAN doesn't match GATEWAY_BOOTSTRAP_SERVERS).
 
-    ACL_SYNC_PRUNE               "true" to delete Gateway ACLs for a principal that
-                                  are no longer implied by its role bindings.
+    ACL_SYNC_DRY_RUN             Default "true". Reads existing Gateway ACLs to print
+                                  the diff without creating or deleting anything (or
+                                  prints the desired plan offline if
+                                  GATEWAY_BOOTSTRAP_SERVERS is unset). Set to "false"
+                                  to apply changes.
+    ACL_SYNC_PRUNE               "true" to delete Gateway ACLs for a synced principal
+                                  that are no longer implied by its role bindings.
                                   Default "false" -- extra ACLs are only logged,
                                   never silently deleted.
-    ACL_SYNC_DRY_RUN             "true" to print the plan without calling the Gateway.
 
 Usage:
     ROLE_BINDINGS_FILE=role-bindings.yaml \\
-    GATEWAY_BOOTSTRAP_SERVERS=localhost:6969 \\
+    GATEWAY_BOOTSTRAP_SERVERS=gateway.example.com:6969 \\
     GATEWAY_SSL_KEYSTORE_LOCATION=/path/to/acl-admin.keystore.p12 \\
-    GATEWAY_SSL_KEYSTORE_PASSWORD=changeit \\
+    GATEWAY_SSL_KEYSTORE_PASSWORD=<password> \\
     GATEWAY_SSL_CA_LOCATION=/path/to/ca.crt \\
+    ACL_SYNC_DRY_RUN=false \\
     python3 rbac_to_gateway_acl.py
 """
 import logging
 import os
 import sys
+from collections import defaultdict
 
 import requests
 import urllib3
@@ -114,7 +127,7 @@ log = logging.getLogger("rbac-to-gateway-acl")
 ROLE_TO_ACL_OPS = {
     "DeveloperRead": {
         "Topic": ["READ", "DESCRIBE"],
-        "Group": ["READ"],
+        "Group": ["READ", "DESCRIBE"],
     },
     "DeveloperWrite": {
         "Topic": ["WRITE", "DESCRIBE"],
@@ -124,6 +137,7 @@ ROLE_TO_ACL_OPS = {
     "ResourceOwner": {
         "Topic": ["READ", "WRITE", "DESCRIBE"],
         "Group": ["READ", "DESCRIBE"],
+        "TransactionalId": ["WRITE", "DESCRIBE"],
     },
 }
 
@@ -146,10 +160,15 @@ PATTERN_TYPE_MAP = {
 
 def load_role_bindings_from_file(path):
     with open(path) as f:
-        return yaml.safe_load(f)
+        data = yaml.safe_load(f)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"expected top-level YAML mapping of principals in {path}, got {type(data).__name__}")
+    return data
 
 
-def load_role_bindings_from_mds(mds_url, cluster_id, principals, auth, verify):
+def load_role_bindings_from_mds(mds_url, cluster_id, principals, auth, verify, session=None):
     """Query Confluent Platform's MDS for role bindings, one principal at a time.
 
     Normalizes MDS's response shape into the same
@@ -158,10 +177,12 @@ def load_role_bindings_from_mds(mds_url, cluster_id, principals, auth, verify):
     table, the diff against the Gateway) never needs to know which source was
     used.
     """
+    base_url = mds_url.rstrip("/")
+    post = session.post if session is not None else requests.post
     role_bindings = {}
     for principal in principals:
-        resp = requests.post(
-            f"{mds_url}/security/1.0/lookup/rolebindings/principal/{requests.utils.quote(principal, safe='')}",
+        resp = post(
+            f"{base_url}/security/1.0/lookup/rolebindings/principal/{requests.utils.quote(principal, safe='')}",
             json={"clusters": {"kafka-cluster": cluster_id}},
             auth=auth,
             verify=verify,
@@ -173,10 +194,11 @@ def load_role_bindings_from_mds(mds_url, cluster_id, principals, auth, verify):
         try:
             roles_for_principal = data["rolebindings"].get(principal, {})
             scope = data["scope"]
-        except KeyError as e:
+        except (KeyError, AttributeError, TypeError) as e:
+            keys = sorted(data.keys()) if isinstance(data, dict) else type(data).__name__
             raise RuntimeError(
                 f"MDS response for {principal} doesn't have the expected "
-                f"'rolebindings' / 'scope' keys -- got {sorted(data.keys())}. "
+                f"'rolebindings' / 'scope' keys -- got {keys}. "
                 "MDS's response shape may have changed since this was last "
                 "verified (Confluent Platform 8.1.0); check "
                 "load_role_bindings_from_mds() against a live query before "
@@ -190,7 +212,7 @@ def load_role_bindings_from_mds(mds_url, cluster_id, principals, auth, verify):
     return role_bindings
 
 
-def discover_principals_via_role(mds_url, role_name, cluster_id, auth, verify):
+def discover_principals_via_role(mds_url, role_name, cluster_id, auth, verify, session=None):
     """Find every principal holding `role_name` on this cluster, via MDS's
     role-scoped reverse lookup.
 
@@ -200,8 +222,10 @@ def discover_principals_via_role(mds_url, role_name, cluster_id, auth, verify):
     fully-qualified principal strings, e.g.
     ["User:CN=...,OU=...,O=...,C=US"].
     """
-    resp = requests.post(
-        f"{mds_url}/security/1.0/lookup/role/{requests.utils.quote(role_name, safe='')}",
+    base_url = mds_url.rstrip("/")
+    post = session.post if session is not None else requests.post
+    resp = post(
+        f"{base_url}/security/1.0/lookup/role/{requests.utils.quote(role_name, safe='')}",
         json={"clusters": {"kafka-cluster": cluster_id}},
         auth=auth,
         verify=verify,
@@ -217,19 +241,23 @@ def discover_principals_via_role(mds_url, role_name, cluster_id, auth, verify):
     return set(data)
 
 
-def discover_all_principals(mds_url, cluster_id, auth, verify):
-    """Every principal holding any role this script maps, on this cluster --
-    what makes RBAC_SOURCE=mds a full sync by default rather than requiring
-    a pre-enumerated principal list.
+def discover_all_principals(mds_url, cluster_id, auth, verify, roles=None, session=None):
+    """Every principal holding any of `roles` (defaults to ROLE_TO_ACL_OPS) on
+    this cluster -- what makes RBAC_SOURCE=mds a full sync by default rather
+    than requiring a pre-enumerated principal list.
     """
+    role_names = ROLE_TO_ACL_OPS if roles is None else roles
     principals = set()
-    for role_name in ROLE_TO_ACL_OPS:
-        principals |= discover_principals_via_role(mds_url, role_name, cluster_id, auth, verify)
+    for role_name in role_names:
+        principals |= discover_principals_via_role(mds_url, role_name, cluster_id, auth, verify, session=session)
     return principals
 
 
 def desired_acls_for_principal(principal, roles, source_cluster_id):
     """Expand {role: [resourcePattern...]} into a flat set of desired AclBindings."""
+    if not roles:
+        return set()
+
     desired = set()
     skipped_other_cluster = 0
 
@@ -240,22 +268,23 @@ def desired_acls_for_principal(principal, roles, source_cluster_id):
 
         ops_by_resource_type = ROLE_TO_ACL_OPS[role_name]
 
-        for binding in bindings:
+        for binding in bindings or []:
+            patterns = binding.get("resourcePatterns") or []
             cluster_id = binding.get("scope", {}).get("clusters", {}).get("kafka-cluster")
             if source_cluster_id and cluster_id != source_cluster_id:
-                skipped_other_cluster += len(binding["resourcePatterns"])
+                skipped_other_cluster += len(patterns)
                 continue
 
-            for rp in binding["resourcePatterns"]:
+            for rp in patterns:
                 resource_type_name = rp["resourceType"]
-                ops = ops_by_resource_type.get(resource_type_name)
-                if not ops:
-                    # e.g. ResourceOwner has no Cluster mapping -- expected, not an error
-                    continue
-
                 resource_type = RESOURCE_TYPE_MAP.get(resource_type_name)
                 if resource_type is None:
                     log.warning("  unmapped resourceType %s, skipping", resource_type_name)
+                    continue
+
+                ops = ops_by_resource_type.get(resource_type_name)
+                if not ops:
+                    log.info("  role %s has no mapping for resourceType %s, skipping", role_name, resource_type_name)
                     continue
 
                 pattern_type = PATTERN_TYPE_MAP.get(rp["patternType"])
@@ -296,6 +325,10 @@ def acl_tuple_to_binding(t):
     return AclBinding(resource_type, resource_name, pattern_type, principal, host, operation, permission)
 
 
+def _binding_to_tuple(b):
+    return (b.restype, b.name, b.resource_pattern_type, b.principal, b.host, b.operation, b.permission_type)
+
+
 def existing_acls_for_principal(admin, principal):
     f = AclBindingFilter(
         ResourceType.ANY,
@@ -306,42 +339,84 @@ def existing_acls_for_principal(admin, principal):
         AclOperation.ANY,
         AclPermissionType.ANY,
     )
-    return {
-        (b.restype, b.name, b.resource_pattern_type, b.principal, b.host, b.operation, b.permission_type)
-        for b in admin.describe_acls(f).result()
-    }
+    return {_binding_to_tuple(b) for b in admin.describe_acls(f).result()}
 
 
-def main():
-    rbac_source = os.environ.get("RBAC_SOURCE", "file")
-    source_cluster_id = os.environ.get("SOURCE_KAFKA_CLUSTER_ID")
-    prune = os.environ.get("ACL_SYNC_PRUNE", "false").lower() == "true"
-    dry_run = os.environ.get("ACL_SYNC_DRY_RUN", "false").lower() == "true"
+def existing_acls_by_principal(admin):
+    f = AclBindingFilter(
+        ResourceType.ANY,
+        None,
+        ResourcePatternType.ANY,
+        None,
+        None,
+        AclOperation.ANY,
+        AclPermissionType.ANY,
+    )
+    by_principal = defaultdict(set)
+    for b in admin.describe_acls(f).result():
+        by_principal[b.principal].add(_binding_to_tuple(b))
+    return dict(by_principal)
 
-    bootstrap = os.environ["GATEWAY_BOOTSTRAP_SERVERS"]
-    admin_conf = {
+
+def build_admin_conf(env=None):
+    if env is None:
+        env = os.environ
+    bootstrap = env["GATEWAY_BOOTSTRAP_SERVERS"]
+    security_protocol = env.get("GATEWAY_SECURITY_PROTOCOL", "SSL").upper()
+    conf = {
         "bootstrap.servers": bootstrap,
-        "security.protocol": os.environ.get("GATEWAY_SECURITY_PROTOCOL", "SSL"),
-        "ssl.keystore.location": os.environ["GATEWAY_SSL_KEYSTORE_LOCATION"],
-        "ssl.keystore.password": os.environ["GATEWAY_SSL_KEYSTORE_PASSWORD"],
-        # ACL-admin control channel, not a customer client path -- skip
-        # hostname verification so this isn't coupled to whatever hostname
-        # the Gateway's cert advertises.
-        "ssl.endpoint.identification.algorithm": "none",
+        "security.protocol": security_protocol,
     }
-    ca_location = os.environ.get("GATEWAY_SSL_CA_LOCATION")
-    if ca_location:
-        admin_conf["ssl.ca.location"] = ca_location
+    if "SSL" in security_protocol:
+        endpoint_id = env.get("GATEWAY_SSL_ENDPOINT_IDENTIFICATION", "https").lower()
+        if endpoint_id not in ("https", "none"):
+            raise ValueError(
+                f"invalid GATEWAY_SSL_ENDPOINT_IDENTIFICATION {endpoint_id!r}, expected 'https' or 'none'"
+            )
+        conf["ssl.endpoint.identification.algorithm"] = endpoint_id
+
+        ca_location = env.get("GATEWAY_SSL_CA_LOCATION")
+        if ca_location:
+            conf["ssl.ca.location"] = ca_location
+
+        keystore_location = env.get("GATEWAY_SSL_KEYSTORE_LOCATION")
+        keystore_password = env.get("GATEWAY_SSL_KEYSTORE_PASSWORD")
+        if security_protocol == "SSL" and (not keystore_location or keystore_password is None):
+            raise ValueError(
+                "GATEWAY_SSL_KEYSTORE_LOCATION and GATEWAY_SSL_KEYSTORE_PASSWORD are required "
+                "when GATEWAY_SECURITY_PROTOCOL=SSL"
+            )
+        if bool(keystore_location) != (keystore_password is not None):
+            raise ValueError(
+                "GATEWAY_SSL_KEYSTORE_LOCATION and GATEWAY_SSL_KEYSTORE_PASSWORD must be set together"
+            )
+        if keystore_location:
+            conf["ssl.keystore.location"] = keystore_location
+            conf["ssl.keystore.password"] = keystore_password
+    return conf
+
+
+def run(env=None):
+    if env is None:
+        env = os.environ
+    rbac_source = env.get("RBAC_SOURCE", "file")
+    source_cluster_id = env.get("SOURCE_KAFKA_CLUSTER_ID")
+    prune = env.get("ACL_SYNC_PRUNE", "false").lower() == "true"
+    dry_run = env.get("ACL_SYNC_DRY_RUN", "true").lower() != "false"
+    explicit_principals = env.get("RBAC_PRINCIPALS")
 
     if rbac_source == "file":
-        role_bindings_file = os.environ["ROLE_BINDINGS_FILE"]
+        role_bindings_file = env["ROLE_BINDINGS_FILE"]
         log.info("Loading role bindings from %s", role_bindings_file)
         role_bindings = load_role_bindings_from_file(role_bindings_file)
+        if explicit_principals:
+            wanted = {p.strip() for p in explicit_principals.split(",") if p.strip()}
+            role_bindings = {p: role_bindings.get(p, {}) for p in sorted(wanted)}
     elif rbac_source == "mds":
-        mds_ca = os.environ.get("MDS_CA_LOCATION")
-        mds_verify_tls = os.environ.get("MDS_VERIFY_TLS", "true").lower() != "false"
-        mds_url = os.environ["MDS_URL"]
-        mds_auth = (os.environ["MDS_USERNAME"], os.environ["MDS_PASSWORD"])
+        mds_ca = env.get("MDS_CA_LOCATION")
+        mds_verify_tls = env.get("MDS_VERIFY_TLS", "true").lower() != "false"
+        mds_url = env["MDS_URL"]
+        mds_auth = (env["MDS_USERNAME"], env["MDS_PASSWORD"])
         mds_verify = False if not mds_verify_tls else (mds_ca if mds_ca else True)
         if not source_cluster_id:
             raise ValueError("SOURCE_KAFKA_CLUSTER_ID is required when RBAC_SOURCE=mds")
@@ -349,38 +424,65 @@ def main():
             log.warning("MDS_VERIFY_TLS=false -- not verifying MDS's certificate. Test environments only.")
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-        explicit_principals = os.environ.get("RBAC_PRINCIPALS")
-        if explicit_principals:
-            principals = [p.strip() for p in explicit_principals.split(",") if p.strip()]
-            log.info(
-                "Querying MDS at %s for %d explicitly-listed principal(s) on cluster %s",
-                mds_url, len(principals), source_cluster_id,
-            )
-        else:
-            log.info(
-                "RBAC_PRINCIPALS not set -- discovering every principal holding %s on cluster %s at %s",
-                sorted(ROLE_TO_ACL_OPS), source_cluster_id, mds_url,
-            )
-            principals = sorted(discover_all_principals(mds_url, source_cluster_id, mds_auth, mds_verify))
-            log.info("Discovered %d principal(s): %s", len(principals), principals)
+        with requests.Session() as session:
+            if explicit_principals:
+                principals = [p.strip() for p in explicit_principals.split(",") if p.strip()]
+                log.info(
+                    "Querying MDS at %s for %d explicitly-listed principal(s) on cluster %s",
+                    mds_url,
+                    len(principals),
+                    source_cluster_id,
+                )
+            else:
+                log.info(
+                    "RBAC_PRINCIPALS not set -- discovering every principal holding %s on cluster %s at %s",
+                    sorted(ROLE_TO_ACL_OPS),
+                    source_cluster_id,
+                    mds_url,
+                )
+                principals = sorted(
+                    discover_all_principals(mds_url, source_cluster_id, mds_auth, mds_verify, session=session)
+                )
+                log.info("Discovered %d principal(s): %s", len(principals), principals)
 
-        role_bindings = load_role_bindings_from_mds(
-            mds_url=mds_url,
-            cluster_id=source_cluster_id,
-            principals=principals,
-            auth=mds_auth,
-            verify=mds_verify,
-        )
+            role_bindings = load_role_bindings_from_mds(
+                mds_url=mds_url,
+                cluster_id=source_cluster_id,
+                principals=principals,
+                auth=mds_auth,
+                verify=mds_verify,
+                session=session,
+            )
     else:
         raise ValueError(f"unknown RBAC_SOURCE {rbac_source!r}, expected 'file' or 'mds'")
 
-    admin = AdminClient(admin_conf)
+    if dry_run and not env.get("GATEWAY_BOOTSTRAP_SERVERS"):
+        log.info(
+            "Dry run enabled (offline -- GATEWAY_BOOTSTRAP_SERVERS not set): "
+            "printing desired ACLs without calling Gateway"
+        )
+        admin = None
+        all_existing = {}
+    else:
+        if dry_run:
+            log.info("Dry run enabled (read-only diff against Gateway; set ACL_SYNC_DRY_RUN=false to apply changes)")
+        admin = AdminClient(build_admin_conf(env))
+        all_existing = existing_acls_by_principal(admin)
+
+    if admin is not None and not explicit_principals:
+        untracked = sorted(set(all_existing) - set(role_bindings))
+        if untracked:
+            log.info(
+                "Gateway also has ACLs for %d principal(s) not present in the RBAC source (left untouched): %s",
+                len(untracked),
+                untracked,
+            )
 
     exit_code = 0
     for principal, roles in role_bindings.items():
         log.info("Principal %s", principal)
         desired = desired_acls_for_principal(principal, roles, source_cluster_id)
-        existing = existing_acls_for_principal(admin, principal)
+        existing = all_existing.get(principal, set())
 
         to_create = desired - existing
         to_prune = existing - desired
@@ -405,9 +507,7 @@ def main():
                     exit_code = 1
 
         if prune and to_prune:
-            filters = [
-                AclBindingFilter(t[0], t[1], t[2], t[3], t[4], t[5], t[6]) for t in to_prune
-            ]
+            filters = [AclBindingFilter(t[0], t[1], t[2], t[3], t[4], t[5], t[6]) for t in to_prune]
             futures = admin.delete_acls(filters)
             for f, future in futures.items():
                 try:
@@ -416,7 +516,11 @@ def main():
                     log.error("  failed to delete ACL %s: %s", f, e)
                     exit_code = 1
 
-    sys.exit(exit_code)
+    return exit_code
+
+
+def main():
+    sys.exit(run())
 
 
 if __name__ == "__main__":
